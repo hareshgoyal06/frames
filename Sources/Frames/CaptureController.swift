@@ -5,6 +5,8 @@ import Combine
 import CoreGraphics
 @preconcurrency import ScreenCaptureKit
 
+enum CaptureMode { case area, window, screen }
+
 @MainActor
 final class CaptureController: NSObject, ObservableObject {
     enum Phase: Equatable {
@@ -28,6 +30,10 @@ final class CaptureController: NSObject, ObservableObject {
     @Published private(set) var isError = false
     @Published private(set) var lastCapture: URL?
     @Published private(set) var recordingStartedAt: Date?
+    @Published private(set) var selectionHint = "Choose what to record in the macOS picker."
+    let library = CaptureLibrary()
+    private let selector = ScreenSelector()
+    private var usesSystemPicker = false
     @Published var copyScreenshots = true {
         didSet { UserDefaults.standard.set(copyScreenshots, forKey: "copyScreenshots") }
     }
@@ -45,10 +51,9 @@ final class CaptureController: NSObject, ObservableObject {
     private var recordingOutput: SCRecordingOutput?
     private var recordingURL: URL?
     private var sessionID: UUID?
-    private var streamStopped = false
+    private var completion = RecordingCompletion()
     private var stopInProgress = false
-    private var outputFinished = false
-    private var recordingFailure: String?
+    private var finalizationWatchdog: Task<Void, Never>?
     private var interruption: String?
 
     override init() {
@@ -61,7 +66,7 @@ final class CaptureController: NSObject, ObservableObject {
         SCContentSharingPicker.shared.add(self)
         if !hotKeys.register(action: { [weak self] id in
             guard let self else { return }
-            if id == 1 { self.takeScreenshot(window: false) }
+            if id == 1 { self.takeScreenshot(.area) }
             if id == 2 {
                 if self.phase == .recording {
                     Task { await self.stopRecording() }
@@ -74,29 +79,45 @@ final class CaptureController: NSObject, ObservableObject {
         }
     }
 
-    func takeScreenshot(window: Bool) {
-        guard phase == .idle else { return }
-        guard CGPreflightScreenCaptureAccess() else {
-            CGRequestScreenCaptureAccess()
-            notify("Allow Frames in System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen the app if macOS requests it.", error: true)
-            return
-        }
+    func takeScreenshot(_ mode: CaptureMode) {
+        guard phase == .idle, requireScreenPermission() else { return }
         phase = .screenshot
         message = nil
         hidePanel()
         Task {
             defer { phase = .idle; screenshotProcess = nil }
             do {
-                // Give the menu-bar panel time to disappear before selection begins.
                 try await Task.sleep(for: .milliseconds(250))
                 let url = try files.makeURL(for: .screenshot)
-                let status = try await runScreenshot(url: url, window: window)
-                guard FileManager.default.fileExists(atPath: url.path) else {
-                    notify("No screenshot saved. Selection was cancelled, or screen access is unavailable. Use Permissions if this was unexpected.")
-                    return
+                if mode == .screen {
+                    guard let selection = await selector.select(.display) else {
+                        notify("Screenshot cancelled.")
+                        return
+                    }
+                    let filter = try await displayFilter(for: selection)
+                    try await Task.sleep(for: .milliseconds(150))
+                    let configuration = SCStreamConfiguration()
+                    configuration.width = Int(filter.contentRect.width * Double(filter.pointPixelScale))
+                    configuration.height = Int(filter.contentRect.height * Double(filter.pointPixelScale))
+                    configuration.showsCursor = false
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+                    guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                        throw NSError(domain: "Frames", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn't encode the screenshot."])
+                    }
+                    try png.write(to: url, options: .atomic)
+                } else {
+                    let status = try await runScreenshot(url: url, window: mode == .window)
+                    guard FileManager.default.fileExists(atPath: url.path) else {
+                        notify("No screenshot saved. Selection was cancelled, or screen access is unavailable. Use Permissions if this was unexpected.")
+                        return
+                    }
+                    guard status == 0 else {
+                        notify("Screenshot capture failed. Check permissions and available disk space.", error: true)
+                        return
+                    }
                 }
-                guard status == 0, let image = NSImage(contentsOf: url), image.isValid else {
-                    notify("The screenshot could not be read. Check screen-recording permission and available disk space.", error: true)
+                guard let image = NSImage(contentsOf: url), image.isValid else {
+                    notify("The screenshot could not be read.", error: true)
                     return
                 }
                 var copied = false
@@ -105,11 +126,30 @@ final class CaptureController: NSObject, ObservableObject {
                     copied = NSPasteboard.general.writeObjects([image])
                 }
                 lastCapture = url
+                library.add(url: url, kind: .screenshot)
                 notify(copied ? "Screenshot saved and copied to clipboard." : "Screenshot saved to Pictures/Frames.")
             } catch {
                 notify("Screenshot failed: \(error.localizedDescription)", error: true)
             }
         }
+    }
+
+    private func requireScreenPermission() -> Bool {
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess()
+            notify("Allow Frames in System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen the app if macOS requests it.", error: true)
+            return false
+        }
+        return true
+    }
+
+    private func displayFilter(for selection: ScreenSelection) async throws -> SCContentFilter {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == selection.displayID }) else {
+            throw NSError(domain: "Frames", code: 1, userInfo: [NSLocalizedDescriptionKey: "The selected display is no longer connected."])
+        }
+        let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        return SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
     }
 
     private func runScreenshot(url: URL, window: Bool) async throws -> Int32 {
@@ -128,8 +168,11 @@ final class CaptureController: NSObject, ObservableObject {
         }
     }
 
-    func chooseRecording() {
+    func chooseRecording(_ mode: CaptureMode? = nil) {
         guard phase == .idle else { return }
+        if mode == .area, !requireScreenPermission() { return }
+        usesSystemPicker = mode != .area
+        selectionHint = mode == .area ? "Drag an area to record. Release to start; Esc cancels." : "Choose what to record in the macOS picker."
         phase = .selecting
         message = nil
         hidePanel()
@@ -137,14 +180,30 @@ final class CaptureController: NSObject, ObservableObject {
             if microphone {
                 let allowed = await AVCaptureDevice.requestAccess(for: .audio)
                 guard allowed else {
-                    phase = .idle
+                    resetRecording()
                     notify("Microphone access was denied. Disable Record microphone, or allow it in System Settings → Privacy & Security → Microphone.", error: true)
                     return
                 }
             }
+            if mode == .area {
+                guard let selection = await selector.select(.area) else {
+                    resetRecording()
+                    notify("Recording cancelled.")
+                    return
+                }
+                do {
+                    let filter = try await displayFilter(for: selection)
+                    try await Task.sleep(for: .milliseconds(150))
+                    await startRecording(filter: filter, sourceRect: selection.sourceRect)
+                } catch {
+                    resetRecording()
+                    notify("Couldn't prepare area recording: \(error.localizedDescription)", error: true)
+                }
+                return
+            }
             let picker = SCContentSharingPicker.shared
             var configuration = SCContentSharingPickerConfiguration()
-            configuration.allowedPickerModes = [.singleDisplay, .singleWindow]
+            configuration.allowedPickerModes = mode == .window ? [.singleWindow] : mode == .screen ? [.singleDisplay] : [.singleDisplay, .singleWindow]
             configuration.allowsChangingSelectedContent = false
             configuration.excludedBundleIDs = [Bundle.main.bundleIdentifier ?? "local.frames.app"]
             picker.defaultConfiguration = configuration
@@ -154,17 +213,18 @@ final class CaptureController: NSObject, ObservableObject {
         }
     }
 
-    private func startRecording(filter: SCContentFilter) async {
+    private func startRecording(filter: SCContentFilter, sourceRect: CGRect? = nil) async {
         guard phase == .selecting else { return }
         phase = .starting
         let id = UUID()
         sessionID = id
         do {
             let url = try files.makeURL(for: .recording)
-            let size = VideoSize(pointWidth: filter.contentRect.width,
-                                 pointHeight: filter.contentRect.height,
+            let rect = sourceRect ?? filter.contentRect
+            let size = VideoSize(pointWidth: rect.width, pointHeight: rect.height,
                                  scale: Double(filter.pointPixelScale))
             let configuration = SCStreamConfiguration()
+            if let sourceRect { configuration.sourceRect = sourceRect }
             configuration.width = size.width
             configuration.height = size.height
             configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
@@ -202,20 +262,20 @@ final class CaptureController: NSObject, ObservableObject {
 
     private func finishRecording(_ output: SCRecordingOutput) async {
         guard output === recordingOutput else { return }
-        outputFinished = true
+        completion.outputFinished = true
         // An output can finish before its stream (for example after a system change).
         await stopStreamAndFinalize()
     }
 
     private func failRecording(_ detail: String) async {
-        recordingFailure = detail
+        completion.failure = detail
         await stopStreamAndFinalize()
     }
 
     private func stopStreamAndFinalize() async {
         guard let id = sessionID else { return }
         phase = .stopping
-        if streamStopped {
+        if completion.streamStopped {
             completeRecordingIfReady()
             return
         }
@@ -231,7 +291,7 @@ final class CaptureController: NSObject, ObservableObject {
             let alreadyStopped = nsError.domain == SCStreamErrorDomain &&
                 [SCStreamError.attemptToStopStreamState.rawValue,
                  SCStreamError.userStopped.rawValue].contains(nsError.code)
-            if !streamStopped && !alreadyStopped {
+            if !completion.streamStopped && !alreadyStopped {
                 stopInProgress = false
                 phase = .recording
                 notify("Capture could not be stopped: \(error.localizedDescription). Retry Stop, or stop sharing from the macOS recording indicator. The capture may still be active.", error: true)
@@ -240,26 +300,39 @@ final class CaptureController: NSObject, ObservableObject {
         }
         guard sessionID == id else { return }
         stopInProgress = false
-        streamStopped = true
+        completion.streamStopped = true
         completeRecordingIfReady()
     }
 
     private func completeRecordingIfReady() {
-        guard streamStopped else { return }
-        if let detail = recordingFailure {
-            // Preserve partial files for recovery rather than deleting user footage.
+        switch completion.outcome {
+        case .waiting:
+            // Never promote a file to success merely because it exists. If the system
+            // never delivers finalization, recover the UI and leave the partial file.
+            if completion.streamStopped, finalizationWatchdog == nil, let id = sessionID {
+                finalizationWatchdog = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                    guard let self, self.sessionID == id else { return }
+                    self.completion.failure = "Timed out waiting for the video file to finalize."
+                    self.completeRecordingIfReady()
+                }
+            }
+            return
+        case .failed(let detail):
             let partial = recordingURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
             resetRecording()
             notify(detail + (partial ? " An unfinished file may remain in Movies/Frames." : ""), error: true)
             return
+        case .saved:
+            break
         }
-        // A stopped stream is not proof of a finalized MP4. Wait for the output delegate.
-        guard outputFinished else { return }
         let url = recordingURL
+        let duration = recordingOutput.map { CMTimeGetSeconds($0.recordedDuration) }
         let warning = interruption
         resetRecording()
         if let url, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
             lastCapture = url
+            library.add(url: url, kind: .recording, duration: duration)
             notify(warning.map { "Recording saved, but capture was interrupted: \($0)" }
                    ?? "Recording saved to Movies/Frames.", error: warning != nil)
         } else {
@@ -269,15 +342,16 @@ final class CaptureController: NSObject, ObservableObject {
 
     private func resetRecording() {
         SCContentSharingPicker.shared.isActive = false
+        usesSystemPicker = false
         stream = nil
         recordingOutput = nil
         recordingURL = nil
         recordingStartedAt = nil
         sessionID = nil
-        streamStopped = false
+        completion = RecordingCompletion()
         stopInProgress = false
-        outputFinished = false
-        recordingFailure = nil
+        finalizationWatchdog?.cancel()
+        finalizationWatchdog = nil
         interruption = nil
         phase = .idle
     }
@@ -287,7 +361,10 @@ final class CaptureController: NSObject, ObservableObject {
         isError = error
     }
 
-    private func hidePanel() { NSApplication.shared.keyWindow?.orderOut(nil) }
+    private func hidePanel() {
+        // Hide our gallery too, so its capture thumbnails don't leak into a new shot.
+        for window in NSApplication.shared.windows where window.isVisible { window.orderOut(nil) }
+    }
 
     func openFolder(_ kind: CaptureKind) {
         let url = files.directory(for: kind)
@@ -307,7 +384,7 @@ extension CaptureController: SCContentSharingPickerObserver {
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker,
                                          didCancelFor stream: SCStream?) {
         Task { @MainActor in
-            guard self.phase == .selecting else { return }
+            guard self.phase == .selecting, self.usesSystemPicker else { return }
             self.resetRecording()
             self.notify("Recording cancelled.")
         }
@@ -315,12 +392,15 @@ extension CaptureController: SCContentSharingPickerObserver {
 
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker,
                                          didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
-        Task { @MainActor in await self.startRecording(filter: filter) }
+        Task { @MainActor in
+            guard self.usesSystemPicker else { return }
+            await self.startRecording(filter: filter)
+        }
     }
 
     nonisolated func contentSharingPickerStartDidFailWithError(_ error: any Error) {
         Task { @MainActor in
-            guard self.phase == .selecting else { return }
+            guard self.phase == .selecting, self.usesSystemPicker else { return }
             self.resetRecording()
             self.notify("Couldn't open the recording picker: \(error.localizedDescription)", error: true)
         }
@@ -354,7 +434,7 @@ extension CaptureController: SCStreamDelegate {
         Task { @MainActor in
             guard stream === self.stream else { return }
             self.phase = .stopping
-            self.streamStopped = true
+            self.completion.streamStopped = true
             let nsError = error as NSError
             if nsError.domain != SCStreamErrorDomain || nsError.code != SCStreamError.userStopped.rawValue {
                 self.interruption = error.localizedDescription

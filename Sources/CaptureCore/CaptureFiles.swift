@@ -1,6 +1,6 @@
 import Foundation
 
-public enum CaptureKind: String, Sendable {
+public enum CaptureKind: String, Codable, Sendable {
     case screenshot = "Screenshot"
     case recording = "Recording"
 
