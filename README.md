@@ -4,7 +4,15 @@ A small, local-first macOS menu-bar app for screenshots and screen recordings. B
 
 The capture panel has separate **Capture** and **Record** grids for area, window, and screen actions, plus a recent-captures strip with drag-and-drop. This is an early prototype: it builds and has automated tests, but interactive capture, playback, and audio validation are still pending.
 
-## Requirements
+## Download (preview)
+
+**[Download Frames 0.2.0 for Apple Silicon](https://github.com/hareshgoyal06/frames/releases/download/v0.2.0/Frames-0.2.0-arm64.dmg)** · [Release notes and checksum](https://github.com/hareshgoyal06/frames/releases/tag/v0.2.0)
+
+Requires **macOS 15+** and an **Apple Silicon Mac** (M-series). Open the DMG, drag Frames into Applications, eject the disk image, and open Frames from Applications. No Xcode or Terminal is required to use the packaged app. This release does not include an Intel build.
+
+**This is an ad-hoc-signed, non-notarized prerelease.** macOS or managed-device policy may block it. A DMG does not resolve the existing signing/security-policy blocker, and interactive UI/capture/audio testing is still pending. See [installation notes](docs/INSTALL.txt); do not disable system security controls.
+
+## Build requirements
 
 - macOS 15 Sequoia or later
 - Xcode 16 or later with the Swift 6 toolchain selected (`xcode-select -p`)
@@ -25,7 +33,15 @@ The build script ad-hoc signs the app for local development. Rebuilding may caus
 SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" ./scripts/build-app.sh
 ```
 
-This is not a notarized distribution build. Signing, notarization, a unique public bundle identifier, and release automation are future work.
+This is not a notarized distribution build. Developer ID signing, notarization, a unique public bundle identifier, Intel/universal release artifacts, and release automation are future work.
+
+### Package a DMG
+
+```sh
+./scripts/package-dmg.sh
+```
+
+This rebuilds the release app for the local build architecture, stages it with an Applications shortcut, installation notes, and MIT license, then creates and verifies `build/Frames-<version>-<architecture>.dmg` and a SHA-256 checksum. It does not perform notarization. DMGs are attached to GitHub Releases, not committed into the source repository.
 
 ### If macOS refuses to launch it
 

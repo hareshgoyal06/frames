@@ -1,0 +1,38 @@
+Frames — macOS preview
+
+INSTALL
+1. Drag Frames.app onto the Applications shortcut in this disk image.
+2. Eject the disk image.
+3. Open Frames from Applications. Look for the viewfinder icon in your menu bar;
+   Frames does not have a Dock icon.
+
+Requires macOS 15 Sequoia or later. Choose the download for your Mac's processor:
+arm64 = Apple Silicon; x86_64 = Intel; universal = both.
+No Xcode or command-line tools are required to use the packaged app.
+
+IMPORTANT: PREVIEW BUILD
+This initial public preview is ad-hoc signed, not Developer ID signed or
+Apple-notarized. macOS or a managed-device policy may prevent it from launching.
+Packaging it in a DMG does not change that. Do not disable Gatekeeper or device
+security controls. An approved signing/notarization workflow is still needed for
+normal trusted distribution; managed Macs may additionally require IT approval.
+
+Build and unit tests pass, but interactive UI, recording, playback, and audio
+checks have not yet been completed. This is not a stable, verified release.
+
+CAPTURE PERMISSIONS
+When using screenshots or area recording, grant Screen & System Audio Recording
+permission when macOS requests it. Quit/reopen Frames if the system asks.
+Microphone permission is needed only if you enable microphone recording.
+
+Screenshots: ~/Pictures/Frames
+Recordings:  ~/Movies/Frames
+
+Shortcuts: Option-Command-3 for a region screenshot;
+Option-Command-5 to choose a screen/window recording or stop an active recording.
+Wait for "Recording saved" before opening an MP4 or quitting.
+
+Source, issues, build instructions, and the manual test checklist:
+https://github.com/hareshgoyal06/frames
+
+Licensed under MIT. See the included LICENSE file.
